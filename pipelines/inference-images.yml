@@ -154,3 +154,63 @@ stages:
 
                 - publish: $(Build.ArtifactStagingDirectory)/images.env
                   artifact: ${{ variables.environmentName }}-image-digests
+
+      - job: PromoteDev
+        displayName: Propose inference release in GitOps
+        dependsOn: PublishDev
+        steps:
+          - checkout: self
+            persistCredentials: false
+          - download: current
+            artifact: ${{ variables.environmentName }}-image-digests
+
+          - bash: |
+              set -euo pipefail
+              git clone --depth 1 --branch "$BASE" "https://github.com/$REPO.git" "$AGENT_TEMPDIRECTORY/platform"
+              python3 -m pip install --quiet PyYAML==6.0.3
+              python3 -m gate.promote "$ARTIFACT/images.env" "$AGENT_TEMPDIRECTORY/platform/$APP" "$REGISTRY"
+            displayName: Validate release and render the updated inference manifests
+            env:
+              BASE: $(gitopsBranch)
+              REPO: $(gitopsRepository)
+              APP: $(gitopsPath)
+              REGISTRY: $(registry)
+              ARTIFACT: $(Pipeline.Workspace)/${{ variables.environmentName }}-image-digests
+
+          - bash: |
+              set -euo pipefail
+              cd "$AGENT_TEMPDIRECTORY/platform"
+              file="$APP/deployment.yaml"
+              if git diff --quiet -- "$file"; then
+                echo "Platform already references this release."
+                exit 0
+              fi
+              if [[ -z "${GH_TOKEN:-}" || "$GH_TOKEN" == '$('* ]]; then
+                echo "Configure GITOPS_GITHUB_TOKEN as a secret pipeline variable." >&2
+                exit 1
+              fi
+              branch="promote/inference-$BUILD_BUILDID"
+              title="Promote inference build $BUILD_BUILDID to $TARGET_ENV"
+              git config --local credential.https://github.com.helper '!gh auth git-credential'
+              if git ls-remote --heads origin "refs/heads/$branch" | grep -q .; then
+                git fetch --depth 1 origin "refs/heads/$branch"
+                git diff --exit-code FETCH_HEAD -- "$file"
+              else
+                git switch -c "$branch"
+                git -c user.name="Azure Pipelines" -c user.email="azure-pipelines@users.noreply.github.com" commit -m "$title" -- "$file"
+                git push origin "HEAD:refs/heads/$branch"
+              fi
+              existing=$(gh pr list --repo "$REPO" --head "$branch" --base "$BASE" --state all --json url --jq '.[0].url // empty')
+              if [[ -n "$existing" ]]; then
+                echo "Existing pull request $existing"
+                exit 0
+              fi
+              gh pr create --repo "$REPO" --base "$BASE" --head "$branch" --title "$title" \
+                --body "Source commit $BUILD_SOURCEVERSION. [Validated images]($SYSTEM_COLLECTIONURI$SYSTEM_TEAMPROJECT/_build/results?buildId=$BUILD_BUILDID)."
+            displayName: Open a platform pull request for review
+            env:
+              GH_TOKEN: $(GITOPS_GITHUB_TOKEN)
+              BASE: $(gitopsBranch)
+              REPO: $(gitopsRepository)
+              APP: $(gitopsPath)
+              TARGET_ENV: $(environmentName)

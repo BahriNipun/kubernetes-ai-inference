@@ -2,3 +2,6 @@ variables:
   environmentName: dev
   serviceConnection: sc-dev
   registry: acrnipunailabsdev
+  gitopsRepository: BahriNipun/ai-platform-infrastructure
+  gitopsBranch: main
+  gitopsPath: gitops/applications/inference

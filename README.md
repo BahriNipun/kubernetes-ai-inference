@@ -152,6 +152,14 @@ python -m unittest discover -s gate
 
 The [image pipeline](pipelines/inference-images.yml) runs unit tests, validates the Kubernetes base, builds each image and runs Trivy, ModelAudit and CPU inference as [separate steps](gate/pipeline.py) on relevant changes to `main`. After the checks pass, it pushes the model and CPU runtime to `acrnipunailabsdev` through `sc-dev`. The `dev-image-digests` artifact contains `images.env` with the source commit, model checksum and digest-pinned ACR references.
 
+### GitOps promotion
+
+After publishing, `PromoteDev` downloads the current run's digest artifact and checks the source commit, registry, repositories and GGUF checksum. It renders the updated platform Deployment with Kustomize. If any release value changed, it opens a GitHub pull request against the branch in [dev variables](environments/dev/variables.yml). The platform repository must be readable anonymously for the checkout. The job skips unchanged releases.
+
+In Azure DevOps, configure `GITOPS_GITHUB_TOKEN` as a secret variable on the inference pipeline. Use a fine-grained GitHub token limited to the platform repository with Contents and Pull requests read/write. Protect the target branch with required review and platform validation. Keep pipeline edits restricted to trusted maintainers. Only the PR creation step receives the token.
+
+Review the two image references and checksum together. Merge the current release PR and close superseded PRs. Flux reconciles the merged revision. To roll back, revert the promotion commit in the platform repository while its previous images are still available in ACR.
+
 ### Inspect or stop the local deployment
 
 ```powershell
@@ -187,5 +195,5 @@ Confirm GPU offload in the logs and benchmark real prompts before moving traffic
 | Observability | Health probes and Prometheus metrics | Add Grafana dashboards and benchmark latency and throughput. |
 | API access | Unauthenticated ClusterIP service and loopback tunnel | Add an authenticated gateway, TLS and request limits. |
 | Supply chain | Image scans and digest capture | Restrict workloads to approved registries and digest-pinned images. |
-| Delivery | Azure DevOps builds and publishes to ACR | Automate deployment through GitOps. |
+| Delivery | Azure DevOps publishes to ACR and proposes GitOps updates | Verify rollout health after merge. |
 | Infrastructure | Single CPU replica on kind | Provision AKS GPU nodes as code, test CUDA and evaluate autoscaling under load. |
