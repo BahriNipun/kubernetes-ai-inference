@@ -1,0 +1,94 @@
+trigger:
+  branches:
+    include: [main]
+  paths:
+    include:
+      - pipelines/inference-images.yml
+      - gate/**
+      - deploy/base/**
+
+pr: none
+
+# Authorize this pipeline for the ARM service connection and both Secure Files.
+# Define COSIGN_PASSWORD as a secret pipeline variable.
+variables:
+  azureConnection: sc-dev
+  registry: acrnipunailabsdev
+
+pool:
+  vmImage: ubuntu-24.04
+
+lockBehavior: sequential
+
+jobs:
+  - deployment: PublishDev
+    environment: dev
+    condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/main'), ne(variables['Build.Reason'], 'PullRequest'))
+    strategy:
+      runOnce:
+        deploy:
+          steps:
+            - download: none
+            - checkout: self
+              persistCredentials: false
+
+            - bash: |
+                set -euo pipefail
+                python3 -m unittest discover -s gate
+                python3 gate/release.py --check-only
+              displayName: Build images and run Trivy, ModelAudit and CPU inference checks
+
+            - task: DownloadSecureFile@1
+              name: signingKey
+              inputs:
+                secureFile: inference-dev.cosign.key
+
+            - task: DownloadSecureFile@1
+              name: trustedKey
+              inputs:
+                secureFile: inference-dev.cosign.pub
+
+            - task: AzureCLI@2
+              displayName: Push checked images to dev ACR and verify Cosign signatures
+              inputs:
+                azureSubscription: $(azureConnection)
+                scriptType: bash
+                scriptLocation: inlineScript
+                inlineScript: |
+                  set -euo pipefail
+                  export DOCKER_CONFIG="$(mktemp -d)"
+                  trap 'rm -rf "$DOCKER_CONFIG"' EXIT
+                  login_server=$(az acr show --name "$REGISTRY" --query loginServer -o tsv)
+                  az acr login --name "$REGISTRY"
+                  cosign=$(python3 -c 'from gate.security import COSIGN; print(COSIGN)')
+                  signer=(docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp
+                          -e DOCKER_CONFIG=/auth -v "$DOCKER_CONFIG:/auth:ro")
+                  output="$BUILD_ARTIFACTSTAGINGDIRECTORY/images.env"
+                  echo "SOURCE_COMMIT=$BUILD_SOURCEVERSION" > "$output"
+                  python3 -c 'from gate.release import SHA; print("MODEL_SHA256=" + SHA)' >> "$output"
+
+                  for name in model runtime; do
+                    # The gate checks these image IDs on this job's private Docker daemon.
+                    id=$(jq -er '.Metadata.ImageID' .model-gate/*/trivy-"$name".json)
+                    [[ "$id" =~ ^sha256:[a-f0-9]{64}$ ]]
+                    repo="$login_server/inference/${name/model/weights}"
+                    tag="$repo:$BUILD_SOURCEVERSION-$BUILD_BUILDID"
+                    docker tag "$id" "$tag"
+                    docker push "$tag" | tee "$AGENT_TEMPDIRECTORY/push.log"
+                    digest=$(awk '$2 == "digest:" {print $3}' "$AGENT_TEMPDIRECTORY/push.log")
+                    [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]
+                    ref="$repo@$digest"
+                    "${signer[@]}" -v "$PRIVATE_KEY:/signing.key:ro" -e COSIGN_PASSWORD \
+                      "$cosign" sign --yes --key /signing.key --tlog-upload=false --new-bundle-format=false "$ref"
+                    "${signer[@]}" -v "$PUBLIC_KEY:/trusted.pub:ro" \
+                      "$cosign" verify --key /trusted.pub --insecure-ignore-tlog --new-bundle-format=false "$ref"
+                    echo "${name^^}_IMAGE=$ref" >> "$output"
+                  done
+              env:
+                REGISTRY: $(registry)
+                PRIVATE_KEY: $(signingKey.secureFilePath)
+                PUBLIC_KEY: $(trustedKey.secureFilePath)
+                COSIGN_PASSWORD: $(COSIGN_PASSWORD)
+
+            - publish: $(Build.ArtifactStagingDirectory)/images.env
+              artifact: verified-dev-images
