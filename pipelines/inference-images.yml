@@ -20,10 +20,79 @@ lockBehavior: sequential
 
 stages:
   - stage: dev
+    condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/main'), ne(variables['Build.Reason'], 'PullRequest'))
     jobs:
+      - job: Validate
+        displayName: Validate code and manifests
+        steps:
+          - bash: python3 -m unittest discover -s gate
+            displayName: Run release and security unit tests
+
+          - bash: python3 -m gate.pipeline validate
+            displayName: Validate the Kubernetes base
+
+      - job: Build
+        displayName: Build candidate images
+        dependsOn: Validate
+        steps:
+          - bash: python3 -m gate.pipeline scanner
+            displayName: Build ModelAudit scanner
+
+          - bash: python3 -m gate.pipeline model
+            displayName: Build model weights and verify SHA-256
+
+          - bash: python3 -m gate.pipeline runtime
+            displayName: Build CPU inference runtime
+
+          - bash: |
+              set -euo pipefail
+              cd .model-gate/pipeline
+              for name in scanner model runtime; do
+                docker save -o "$name.tar" "$(cat "$name")"
+              done
+            displayName: Export candidate images by ID
+
+          - publish: .model-gate/pipeline
+            artifact: candidates
+
+      - job: Verify
+        displayName: Check image security and inference
+        dependsOn: Build
+        steps:
+          - download: current
+            artifact: candidates
+
+          - bash: |
+              set -euo pipefail
+              mkdir -p .model-gate/pipeline
+              for name in scanner model runtime; do
+                docker load -i "$PIPELINE_WORKSPACE/candidates/$name.tar"
+                cp "$PIPELINE_WORKSPACE/candidates/$name" .model-gate/pipeline/
+              done
+            displayName: Restore candidate images and IDs
+
+          - bash: python3 -m gate.pipeline trivy
+            displayName: Scan all three images with Trivy
+
+          - bash: python3 -m gate.pipeline audit
+            displayName: Audit GGUF weights offline with ModelAudit
+
+          - bash: python3 -m gate.pipeline inference
+            displayName: Test isolated CPU health and chat inference
+
+          - bash: |
+              set -euo pipefail
+              cd "$PIPELINE_WORKSPACE/candidates"
+              sha256sum model runtime model.tar runtime.tar > "$BUILD_ARTIFACTSTAGINGDIRECTORY/checked.sha256"
+            displayName: Record checked archives
+
+          - publish: $(Build.ArtifactStagingDirectory)/checked.sha256
+            artifact: checksums
+
       - deployment: PublishDev
+        displayName: Publish checked images to ACR
+        dependsOn: Verify
         environment: ${{ variables.environmentName }}
-        condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/main'), ne(variables['Build.Reason'], 'PullRequest'))
         strategy:
           runOnce:
             deploy:
@@ -32,29 +101,24 @@ stages:
                 - checkout: self
                   persistCredentials: false
 
-                - bash: python3 -m unittest discover -s gate
-                  displayName: Run release and security unit tests
+                - download: current
+                  artifact: candidates
+                  patterns: |
+                    model
+                    model.tar
+                    runtime
+                    runtime.tar
 
-                - bash: python3 -m gate.pipeline validate
-                  displayName: Validate the Kubernetes base
+                - download: current
+                  artifact: checksums
 
-                - bash: python3 -m gate.pipeline scanner
-                  displayName: Build ModelAudit scanner
-
-                - bash: python3 -m gate.pipeline model
-                  displayName: Build model weights and verify SHA-256
-
-                - bash: python3 -m gate.pipeline runtime
-                  displayName: Build CPU inference runtime
-
-                - bash: python3 -m gate.pipeline trivy
-                  displayName: Scan all three images with Trivy
-
-                - bash: python3 -m gate.pipeline audit
-                  displayName: Audit GGUF weights offline with ModelAudit
-
-                - bash: python3 -m gate.pipeline inference
-                  displayName: Test isolated CPU health and chat inference
+                - bash: |
+                    set -euo pipefail
+                    cd "$PIPELINE_WORKSPACE/candidates"
+                    sha256sum -c ../checksums/checked.sha256
+                    docker load -i model.tar
+                    docker load -i runtime.tar
+                  displayName: Verify and restore checked images
 
                 - task: AzureCLI@2
                   displayName: Push checked images to ${{ variables.environmentName }} ACR and record manifest digests
@@ -73,8 +137,8 @@ stages:
                       python3 -c 'from gate.release import SHA; print("MODEL_SHA256=" + SHA)' >> "$output"
 
                       for name in model runtime; do
-                        # The gate checks these image IDs on this job's private Docker daemon.
-                        id=$(jq -er '.Metadata.ImageID' .model-gate/pipeline/trivy-"$name".json)
+                        # Publish only the immutable IDs passed by the verification job.
+                        id=$(cat "$PIPELINE_WORKSPACE/candidates/$name")
                         [[ "$id" =~ ^sha256:[a-f0-9]{64}$ ]]
                         repo="$login_server/inference/${name/model/weights}"
                         tag="$repo:$BUILD_SOURCEVERSION-$BUILD_BUILDID"

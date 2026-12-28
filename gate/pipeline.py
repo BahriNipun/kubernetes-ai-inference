@@ -1,4 +1,4 @@
-"""Run one Azure Pipelines step on the shared build agent."""
+"""Run one Azure Pipelines step using image IDs shared through pipeline artifacts."""
 import argparse
 
 from . import release, security
@@ -10,16 +10,16 @@ BUILDS = {"scanner": "Scanner", "model": "Model", "runtime": "Runtime"}
 def run_step(step):
     if step == "validate":
         release.load_base()
-        DIRECTORY.mkdir(parents=True)
         return
 
     if step in BUILDS:
+        DIRECTORY.mkdir(parents=True, exist_ok=True)
         args = ["--build-arg", "SHA=" + release.SHA] if step == "model" else []
         image_id = release.build(BUILDS[step], *args)
         (DIRECTORY / step).write_text(image_id)
         return
 
-    # Carry immutable image IDs across steps on the same Docker daemon.
+    # The verification job restores these IDs alongside the candidate images.
     images = {name: (DIRECTORY / name).read_text() for name in BUILDS}
     checksum = DIRECTORY / "model.tar.sha256"
     if step == "trivy":
