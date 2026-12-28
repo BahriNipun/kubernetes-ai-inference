@@ -113,19 +113,13 @@ def validate(result):
 def main():
     """
     Prepare and release the pinned GGUF to a local kind cluster.
-    The model is scanned for vulnerabilities and validated for inference correctness before signing and deployment.
+    The model is scanned for vulnerabilities and validated for inference correctness before deployment.
     """
     parser = argparse.ArgumentParser()
     actions = parser.add_mutually_exclusive_group()
     actions.add_argument("--deploy-local", action="store_true")
-    actions.add_argument("--check-only", action="store_true", help="Run all scans and inference without signing or deploying")
-    actions.add_argument("--init-key", action="store_true")
-    actions.add_argument("--verify", type=Path, metavar="RELEASE_DIR")
+    actions.add_argument("--check-only", action="store_true", help="Run all scans and inference without retaining the archive or deploying")
     args = parser.parse_args()
-    if args.init_key:
-        return security.init_keys(security.KEYS)
-    if args.verify:
-        return security.verify(args.verify.resolve(), security.KEYS)
     REPORTS.mkdir(exist_ok=True)
     directory = Path(tempfile.mkdtemp(dir=REPORTS))
     print("Evidence:", directory, flush=True)
@@ -141,28 +135,24 @@ def main():
     image = "docker.io/local/inference-weights:" + candidate.split(":")[1]
     archive = directory / "model.tar"
     try:
-        # A local tag gives the Docker archive its import name. Only a verified
-        # signature permits this archive to leave the release directory for kind.
         run("docker", "tag", candidate, image)
         digest = security.scan_images(images, directory, image)
         answer = check_model(scanner, candidate, runtime_id, directory)
-        # Model checks can take minutes. Detect archive replacement before signing.
+        # Model checks can take minutes. Detect archive replacement before recording approval.
         if security.archive_digest(directory) != digest:
             raise ValueError("Model archive changed after Trivy scan")
         if args.check_only:
             archive.unlink()
-            print("Checks passed. No signing or deployment requested.")
+            print("Checks passed. No deployment requested.")
             return
-        security.sign(directory, security.KEYS)
-        security.verify(directory, security.KEYS)
     except BaseException:
         archive.unlink(missing_ok=True)
         raise
     run("docker", "tag", runtime_id, runtime)
     (directory / "approved.json").write_text(json.dumps(dict(
         sha256=SHA, scanner=scanner, runtime=runtime, image=image, answer=answer,
-        image_ids=images, trivy=security.TRIVY, cosign=security.COSIGN,
-        archive="model.tar", archive_sha256=digest, signature="model.sig"), indent=2))
+        image_ids=images, trivy=security.TRIVY,
+        archive="model.tar", archive_sha256=digest), indent=2))
     print("Approved", image, flush=True)
     if args.deploy_local:
         cfg = Path.home() / ".kube/inference-kind.yaml"
