@@ -1,0 +1,4 @@
+variables:
+  environmentName: dev
+  serviceConnection: sc-dev
+  registry: acrnipunailabsdev

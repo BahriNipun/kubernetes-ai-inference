@@ -4,14 +4,14 @@ trigger:
   paths:
     include:
       - pipelines/inference-images.yml
+      - environments/dev/variables.yml
       - gate/**
       - deploy/base/**
 
 pr: none
 
 variables:
-  azureConnection: sc-dev
-  registry: acrnipunailabsdev
+  - template: ../environments/dev/variables.yml
 
 pool:
   vmImage: ubuntu-24.04
@@ -20,7 +20,7 @@ lockBehavior: sequential
 
 jobs:
   - deployment: PublishDev
-    environment: dev
+    environment: ${{ variables.environmentName }}
     condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/main'), ne(variables['Build.Reason'], 'PullRequest'))
     strategy:
       runOnce:
@@ -37,9 +37,9 @@ jobs:
               displayName: Build images and run Trivy, ModelAudit and CPU inference checks
 
             - task: AzureCLI@2
-              displayName: Push checked images to dev ACR and record manifest digests
+              displayName: Push checked images to ${{ variables.environmentName }} ACR and record manifest digests
               inputs:
-                azureSubscription: $(azureConnection)
+                azureSubscription: ${{ variables.serviceConnection }}
                 scriptType: bash
                 scriptLocation: inlineScript
                 inlineScript: |
@@ -69,4 +69,4 @@ jobs:
                 REGISTRY: $(registry)
 
             - publish: $(Build.ArtifactStagingDirectory)/images.env
-              artifact: dev-image-digests
+              artifact: ${{ variables.environmentName }}-image-digests
