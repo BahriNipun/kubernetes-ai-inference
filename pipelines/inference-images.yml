@@ -18,73 +18,75 @@ pool:
 
 lockBehavior: sequential
 
-jobs:
-  - deployment: PublishDev
-    environment: ${{ variables.environmentName }}
-    condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/main'), ne(variables['Build.Reason'], 'PullRequest'))
-    strategy:
-      runOnce:
-        deploy:
-          steps:
-            - download: none
-            - checkout: self
-              persistCredentials: false
+stages:
+  - stage: dev
+    jobs:
+      - deployment: PublishDev
+        environment: ${{ variables.environmentName }}
+        condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/main'), ne(variables['Build.Reason'], 'PullRequest'))
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - download: none
+                - checkout: self
+                  persistCredentials: false
 
-            - bash: python3 -m unittest discover -s gate
-              displayName: Run release and security unit tests
+                - bash: python3 -m unittest discover -s gate
+                  displayName: Run release and security unit tests
 
-            - bash: python3 -m gate.pipeline validate
-              displayName: Validate the Kubernetes base
+                - bash: python3 -m gate.pipeline validate
+                  displayName: Validate the Kubernetes base
 
-            - bash: python3 -m gate.pipeline scanner
-              displayName: Build ModelAudit scanner
+                - bash: python3 -m gate.pipeline scanner
+                  displayName: Build ModelAudit scanner
 
-            - bash: python3 -m gate.pipeline model
-              displayName: Build model weights and verify SHA-256
+                - bash: python3 -m gate.pipeline model
+                  displayName: Build model weights and verify SHA-256
 
-            - bash: python3 -m gate.pipeline runtime
-              displayName: Build CPU inference runtime
+                - bash: python3 -m gate.pipeline runtime
+                  displayName: Build CPU inference runtime
 
-            - bash: python3 -m gate.pipeline trivy
-              displayName: Scan all three images with Trivy
+                - bash: python3 -m gate.pipeline trivy
+                  displayName: Scan all three images with Trivy
 
-            - bash: python3 -m gate.pipeline audit
-              displayName: Audit GGUF weights offline with ModelAudit
+                - bash: python3 -m gate.pipeline audit
+                  displayName: Audit GGUF weights offline with ModelAudit
 
-            - bash: python3 -m gate.pipeline inference
-              displayName: Test isolated CPU health and chat inference
+                - bash: python3 -m gate.pipeline inference
+                  displayName: Test isolated CPU health and chat inference
 
-            - task: AzureCLI@2
-              displayName: Push checked images to ${{ variables.environmentName }} ACR and record manifest digests
-              inputs:
-                azureSubscription: ${{ variables.serviceConnection }}
-                scriptType: bash
-                scriptLocation: inlineScript
-                inlineScript: |
-                  set -euo pipefail
-                  export DOCKER_CONFIG="$(mktemp -d)"
-                  trap 'rm -rf "$DOCKER_CONFIG"' EXIT
-                  login_server=$(az acr show --name "$REGISTRY" --query loginServer -o tsv)
-                  az acr login --name "$REGISTRY"
-                  output="$BUILD_ARTIFACTSTAGINGDIRECTORY/images.env"
-                  echo "SOURCE_COMMIT=$BUILD_SOURCEVERSION" > "$output"
-                  python3 -c 'from gate.release import SHA; print("MODEL_SHA256=" + SHA)' >> "$output"
+                - task: AzureCLI@2
+                  displayName: Push checked images to ${{ variables.environmentName }} ACR and record manifest digests
+                  inputs:
+                    azureSubscription: ${{ variables.serviceConnection }}
+                    scriptType: bash
+                    scriptLocation: inlineScript
+                    inlineScript: |
+                      set -euo pipefail
+                      export DOCKER_CONFIG="$(mktemp -d)"
+                      trap 'rm -rf "$DOCKER_CONFIG"' EXIT
+                      login_server=$(az acr show --name "$REGISTRY" --query loginServer -o tsv)
+                      az acr login --name "$REGISTRY"
+                      output="$BUILD_ARTIFACTSTAGINGDIRECTORY/images.env"
+                      echo "SOURCE_COMMIT=$BUILD_SOURCEVERSION" > "$output"
+                      python3 -c 'from gate.release import SHA; print("MODEL_SHA256=" + SHA)' >> "$output"
 
-                  for name in model runtime; do
-                    # The gate checks these image IDs on this job's private Docker daemon.
-                    id=$(jq -er '.Metadata.ImageID' .model-gate/pipeline/trivy-"$name".json)
-                    [[ "$id" =~ ^sha256:[a-f0-9]{64}$ ]]
-                    repo="$login_server/inference/${name/model/weights}"
-                    tag="$repo:$BUILD_SOURCEVERSION-$BUILD_BUILDID"
-                    docker tag "$id" "$tag"
-                    docker push "$tag" | tee "$AGENT_TEMPDIRECTORY/push.log"
-                    digest=$(awk '$2 == "digest:" {print $3}' "$AGENT_TEMPDIRECTORY/push.log")
-                    [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]
-                    ref="$repo@$digest"
-                    echo "${name^^}_IMAGE=$ref" >> "$output"
-                  done
-              env:
-                REGISTRY: $(registry)
+                      for name in model runtime; do
+                        # The gate checks these image IDs on this job's private Docker daemon.
+                        id=$(jq -er '.Metadata.ImageID' .model-gate/pipeline/trivy-"$name".json)
+                        [[ "$id" =~ ^sha256:[a-f0-9]{64}$ ]]
+                        repo="$login_server/inference/${name/model/weights}"
+                        tag="$repo:$BUILD_SOURCEVERSION-$BUILD_BUILDID"
+                        docker tag "$id" "$tag"
+                        docker push "$tag" | tee "$AGENT_TEMPDIRECTORY/push.log"
+                        digest=$(awk '$2 == "digest:" {print $3}' "$AGENT_TEMPDIRECTORY/push.log")
+                        [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]
+                        ref="$repo@$digest"
+                        echo "${name^^}_IMAGE=$ref" >> "$output"
+                      done
+                  env:
+                    REGISTRY: $(registry)
 
-            - publish: $(Build.ArtifactStagingDirectory)/images.env
-              artifact: ${{ variables.environmentName }}-image-digests
+                - publish: $(Build.ArtifactStagingDirectory)/images.env
+                  artifact: ${{ variables.environmentName }}-image-digests
