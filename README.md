@@ -1,10 +1,10 @@
 # Kubernetes AI inference platform
 
-Run an open-weight language model on a Windows laptop and serve it through an OpenAI-compatible API. Docker Desktop hosts a local Kubernetes cluster using kind. The release workflow checks the model and its software dependencies before the cluster receives them. Prompts and generation stay on the local server.
+Serve Qwen through an OpenAI-compatible API on Azure Kubernetes Service (AKS) or a local kind cluster. Azure DevOps builds and checks the CPU images. The platform repository controls which image digests Flux deploys to dev.
 
-**Current status.** Local CPU inference has been demonstrated. The latest patched images passed the security checks and isolated inference test. Deployment of that rebuilt set and GPU inference on Azure Kubernetes Service (AKS) remain unverified.
+**Dev status.** The CPU deployment passed its model checksum and health checks on AKS. The gateway probe reached the internal service, and the meal-web probe was blocked as expected. End-to-end chat on AKS and GPU inference remain unverified.
 
-[Set up the cluster](#recreate-or-update) · [Try the API](#use-the-existing-windows-cluster) · [Inspect a blocked release](#troubleshooting-blocked-releases) · [Plan the AKS migration](#move-to-aks)
+[Dev release flow](#dev-release-flow) · [GitOps setup](#gitops-promotion) · [Run locally](#recreate-or-update) · [Try the local API](#use-the-existing-windows-cluster) · [GPU experiments](#optional-gpu-deployment-on-aks)
 
 ## Architecture and release workflow
 
@@ -14,26 +14,52 @@ Run an open-weight language model on a Windows laptop and serve it through an Op
 | GGUF | Model file format | Stores the quantized model |
 | llama.cpp | LLM inference engine | Loads and runs the model |
 | Trivy | Vulnerability scanner | Scans container images and dependencies |
-| Qwen/Qwen2.5-0.5B-Instruct-GGUF | Hugging Face model | open-weight language model
+| ModelAudit | Model scanner | Checks the GGUF offline before inference testing |
+
+### Dev release flow
+
+The [Azure DevOps pipeline](pipelines/inference-images.yml) runs five jobs in the `dev` stage. A failed job stops the release. Only the weights and CPU runtime go to Azure Container Registry (ACR).
 
 ```mermaid
 flowchart TD
-    HF[Hugging Face GGUF] --> Build[Package weights and verify SHA-256]
-    Build --> Trivy[Trivy scans weights, runtime and scanner images]
-    Trivy --> Audit[ModelAudit checks GGUF offline]
-    Audit --> Test[Isolated llama.cpp health and chat tests]
-    Test --> Check[Recheck archive SHA-256]
-    Check --> Load[Load checksum-checked archive and tested CPU image into kind]
-    subgraph Local Kubernetes
-        Load --> Init[Init container verifies and copies weights]
-        Init --> Volume[Per-pod model volume]
-        Volume --> Server[llama.cpp CPU server]
-        Service[ClusterIP service] --> Server
+    Source["Relevant change on main in kubernetes-ai-inference"] --> Validate
+    subgraph Dev["Azure DevOps · dev"]
+        Validate["Validate · Unit tests and Kubernetes base"] --> Build
+        Build["Build · Scanner, weights and CPU runtime"] -->|Candidate images| Verify
+        Verify["Verify · Trivy, offline ModelAudit and CPU chat test"] -->|Checked archives and checksums| PublishDev
+        PublishDev["PublishDev · Verify checksums and push to ACR"] -->|images.env| PromoteDev
+        PromoteDev["PromoteDev · Validate digests and render Kustomize"] --> Changed{"Deployment changed?"}
+        Changed -->|No| Skip["Finish without a pull request"]
     end
-    Client[Local client] -->|Loopback port forward| Service
+    Changed -->|Yes| PR["Open a pull request in ai-platform-infrastructure"]
+    PR -->|Review and merge| Main["Platform main · gitops/applications/inference"]
+    Main --> Flux["Flux reconciles app-inference"]
+    Flux --> AKS["AKS · llm Deployment and ClusterIP Service"]
+    PublishDev --> ACR["Dev ACR"]
+    ACR -->|AKS pulls both images by digest| AKS
 ```
 
-The diagram shows a successful `--deploy-local` run. A failed mandatory check stops promotion. The init container gets the weights from the checksum-checked archive, so pod startup requires no Hugging Face download. The server mounts the model volume read-only.
+Publishing images alone leaves the running deployment unchanged. The [promotion step](gate/promote.py) proposes both image digests and the GGUF checksum together. After merge, Flux applies the [platform manifests](https://github.com/BahriNipun/ai-platform-infrastructure/tree/main/gitops/applications/inference).
+
+### Model startup and API access
+
+```mermaid
+flowchart TD
+    subgraph Cluster["Dev AKS"]
+    Init["Init container verifies the GGUF checksum"] -->|Copies weights| Volume["Per-pod emptyDir"]
+    Volume -->|Read-only mount| Server["llama.cpp CPU server"]
+    Gateway["AKS gateway probe"] -->|GET /health| Service["llm · ClusterIP port 8080"]
+    Service --> Server
+    end
+    subgraph Laptop["Windows and kind"]
+    Local["Local client on Windows"] -->|Loopback port forward| Kind["Local kind service"]
+    Kind --> LocalServer["Local llama.cpp CPU server"]
+    end
+```
+
+The dev Service is internal. Network policy permits the gateway workload to reach `llm.inference.svc.cluster.local:8080`. The current gateway runs a connectivity probe. There is no public chat endpoint.
+
+For local development, `python gate/release.py --deploy-local` runs the checks and loads the scanned weights archive and tested CPU image directly into kind. Both environments start from packaged weights, so pods need no Hugging Face download.
 
 A single llama.cpp server runs [Qwen2.5 0.5B Instruct Q4_K_M](https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/blob/main/qwen2.5-0.5b-instruct-q4_k_m.gguf) behind a ClusterIP service. This small open-weight model is intended for integration tests. Expect limited reasoning quality. The server handles one generation at a time with a 4096-token context.
 
@@ -172,7 +198,7 @@ kubectl --kubeconfig $cfg -n inference scale deploy/llm --replicas=0
 # kind delete cluster --name inference --kubeconfig $cfg
 ```
 
-## Move to AKS
+## Optional GPU deployment on AKS
 
 1. Prepare an isolated AKS environment with a [Linux NVIDIA GPU node pool](https://learn.microsoft.com/en-us/azure/aks/use-nvidia-gpu). Verify drivers and the device plugin advertise GPUs. The overlay tolerates `sku=gpu:NoSchedule`. Adjust it for your pool's taints.
 2. The [CUDA server](https://github.com/ggml-org/llama.cpp/blob/master/docs/docker.md) requests one GPU through its limit and sets 99 layers for offload. Pin the CUDA image to a tested digest before promotion. The small model is useful for parity checks, but dedicating a GPU to it may be uneconomical.
@@ -190,10 +216,10 @@ Confirm GPU offload in the logs and benchmark real prompts before moving traffic
 
 ## Roadmap
 
-| Area | Local implementation | Proposed next step |
+| Area | Current implementation | Proposed next step |
 |---|---|---|
 | Observability | Health probes and Prometheus metrics | Add Grafana dashboards and benchmark latency and throughput. |
 | API access | Unauthenticated ClusterIP service and loopback tunnel | Add an authenticated gateway, TLS and request limits. |
 | Supply chain | Image scans and digest capture | Restrict workloads to approved registries and digest-pinned images. |
 | Delivery | Azure DevOps publishes to ACR and proposes GitOps updates | Verify rollout health after merge. |
-| Infrastructure | Single CPU replica on kind | Provision AKS GPU nodes as code, test CUDA and evaluate autoscaling under load. |
+| Infrastructure | Single CPU replica on kind and dev AKS | Provision AKS GPU nodes as code, test CUDA and evaluate autoscaling under load. |
