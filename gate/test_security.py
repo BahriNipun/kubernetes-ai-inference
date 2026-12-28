@@ -3,7 +3,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from gate import security, release
+from gate import pipeline, security, release
 
 
 class SecurityTests(unittest.TestCase):
@@ -75,6 +75,35 @@ class SecurityTests(unittest.TestCase):
             release.main()
             self.assertTrue(any("load" in c.args for c in run.call_args_list))
             self.assertTrue(any("apply" in c.args for c in run.call_args_list))
+
+    def test_pipeline_steps_share_checked_images(self):
+        def scan(images, directory, model):
+            self.assertEqual(images, {"model": "M", "scanner": "S", "runtime": "R"})
+            self.assertEqual(model, "M")
+            (directory / "model.tar").write_bytes(b"fixture")
+            return security.archive_digest(directory)
+
+        with (tempfile.TemporaryDirectory() as temp,
+              patch.object(pipeline, "DIRECTORY", Path(temp) / "pipeline") as directory,
+              patch.object(release, "load_base"),
+              patch.object(release, "build", side_effect=lambda name, *args: name[0]),
+              patch.object(security, "scan_images", side_effect=scan),
+              patch.object(release, "checked_weights") as weights,
+              patch.object(release, "audit_model") as audit,
+              patch.object(release, "test_inference") as inference):
+            for step in ("validate", "scanner", "model", "runtime", "trivy", "audit"):
+                pipeline.run_step(step)
+            weights.assert_called_once_with("M")
+            offline = weights.return_value.__enter__.return_value
+            audit.assert_called_once_with("S", directory, offline)
+            archive = directory / "model.tar"
+            archive.write_bytes(b"changed")
+            with self.assertRaisesRegex(ValueError, "Model archive changed"):
+                pipeline.run_step("inference")
+            archive.write_bytes(b"fixture")
+            pipeline.run_step("inference")
+            inference.assert_called_with("S", "R", offline)
+            self.assertFalse(archive.exists())
 
     def test_check_only_discards_archive(self):
         def scan(images, directory, tag):

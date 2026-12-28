@@ -150,7 +150,7 @@ python -m unittest discover -s gate
 
 ### Azure DevOps publishing
 
-The [image pipeline](pipelines/inference-images.yml) runs the tests and `--check-only` on relevant changes to `main`. After the checks pass, it pushes the model and CPU runtime to `acrnipunailabsdev` through `sc-dev`. The `dev-image-digests` artifact contains `images.env` with the source commit, model checksum and digest-pinned ACR references.
+The [image pipeline](pipelines/inference-images.yml) runs unit tests, validates the Kubernetes base, builds each image and runs Trivy, ModelAudit and CPU inference as [separate steps](gate/pipeline.py) on relevant changes to `main`. After the checks pass, it pushes the model and CPU runtime to `acrnipunailabsdev` through `sc-dev`. The `dev-image-digests` artifact contains `images.env` with the source commit, model checksum and digest-pinned ACR references.
 
 ### Inspect or stop the local deployment
 

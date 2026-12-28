@@ -1,5 +1,6 @@
 """Prepare and release the pinned GGUF to a local kind cluster."""
 import argparse
+from contextlib import contextmanager
 import json
 import os
 import subprocess
@@ -57,36 +58,48 @@ with urllib.request.urlopen(req, timeout=30) as r:
         raise ValueError("Unexpected inference result")
     return answer
 
-def check_model(scanner, candidate, runtime, directory):
-    """
-    Scan the GGUF weights for malware and validate inference correctness.
-    """
+
+@contextmanager
+def checked_weights(candidate):
+    """Mount the pinned weights read-only and verify their checksum before use."""
     source = run("docker", "create", "-v", "/tmp", candidate)
     try:
-        # Both ModelAudit and llama.cpp read the same weights. Neither can modify the volume.
         mount = ["--volumes-from", source + ":ro"]
         offline = ["--network=none", *LIMITS, *mount]
         digest = run("docker", "run", "--rm", *offline, "--entrypoint", "sha256sum",
                      candidate, "/tmp/model.gguf").split()[0]
         if digest != SHA:
             raise ValueError("Unexpected weights digest")
-        print("Scanning GGUF offline", flush=True)
-        report = directory / "scan.json"
-        with report.open("wb") as out:
-            subprocess.run(["docker", "run", "--rm", *offline, scanner,
-                            "modelaudit", "scan", "/tmp/model.gguf", "--format", "json",
-                            "--strict", "--no-triage"], stdout=out, check=True, timeout=600)
-        validate(json.loads(report.read_bytes()))
-        print("Testing isolated inference", flush=True)
-        server = run("docker", "run", "-d", *offline, runtime, "--model", "/tmp/model.gguf",
-                     "--host", "127.0.0.1", "--port", "8080", "--alias", "qwen",
-                     "--ctx-size", "4096", "--parallel", "1", "--threads", "2")
-        try:
-            return probe(server, scanner)
-        finally:
-            run("docker", "rm", "-f", server)
+        yield offline
     finally:
         run("docker", "rm", "-v", source)
+
+
+def audit_model(scanner, directory, offline):
+    print("Scanning GGUF offline", flush=True)
+    report = directory / "scan.json"
+    with report.open("wb") as out:
+        subprocess.run(["docker", "run", "--rm", *offline, scanner,
+                        "modelaudit", "scan", "/tmp/model.gguf", "--format", "json",
+                        "--strict", "--no-triage"], stdout=out, check=True, timeout=600)
+    validate(json.loads(report.read_bytes()))
+
+
+def test_inference(scanner, runtime, offline):
+    print("Testing isolated inference", flush=True)
+    server = run("docker", "run", "-d", *offline, runtime, "--model", "/tmp/model.gguf",
+                 "--host", "127.0.0.1", "--port", "8080", "--alias", "qwen",
+                 "--ctx-size", "4096", "--parallel", "1", "--threads", "2")
+    try:
+        return probe(server, scanner)
+    finally:
+        run("docker", "rm", "-f", server)
+
+
+def check_model(scanner, candidate, runtime, directory):
+    with checked_weights(candidate) as offline:
+        audit_model(scanner, directory, offline)
+        return test_inference(scanner, runtime, offline)
 
 
 def validate(result):
@@ -110,6 +123,13 @@ def validate(result):
         raise ValueError("Missing or non-clean scan. Inspect scan.json")
 
 
+def load_base():
+    base = run("kubectl", "kustomize", "deploy/base")
+    if base.count(CPU_IMAGE) != 1:
+        raise ValueError("Missing or duplicate CPU runtime placeholder")
+    return base
+
+
 def main():
     """
     Prepare and release the pinned GGUF to a local kind cluster.
@@ -123,9 +143,7 @@ def main():
     REPORTS.mkdir(exist_ok=True)
     directory = Path(tempfile.mkdtemp(dir=REPORTS))
     print("Evidence:", directory, flush=True)
-    base = run("kubectl", "kustomize", "deploy/base")
-    if base.count(CPU_IMAGE) != 1:
-        raise ValueError("Missing or duplicate CPU runtime placeholder")
+    base = load_base()
     scanner = build("Scanner")
     candidate = build("Model", "--build-arg", "SHA=" + SHA)
     runtime_id = build("Runtime")
