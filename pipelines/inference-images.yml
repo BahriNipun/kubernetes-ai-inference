@@ -191,14 +191,23 @@ stages:
               fi
               branch="promote/inference-$BUILD_BUILDID"
               title="Promote inference build $BUILD_BUILDID to $TARGET_ENV"
-              git config --local credential.https://github.com.helper '!gh auth git-credential'
-              if git ls-remote --heads origin "refs/heads/$branch" | grep -q .; then
-                git fetch --depth 1 origin "refs/heads/$branch"
+              # Use only the promotion token for GitHub, even on agents with Git credentials.
+              export GIT_TERMINAL_PROMPT=0 GH_PROMPT_DISABLED=1
+              remote_git=(git -c credential.helper= -c 'credential.helper=!gh auth git-credential' -c http.extraHeader=)
+              [[ "$(git remote get-url origin)" == "https://github.com/$REPO.git" ]]
+              gh api user --jq '"GitHub account: " + .login'
+              gh api "repos/$REPO" --jq '"Target: " + .full_name + " (archived: " + (.archived | tostring) + ")"'
+              remote_ref=$("${remote_git[@]}" ls-remote --heads origin "refs/heads/$branch")
+              if [[ -n "$remote_ref" ]]; then
+                "${remote_git[@]}" fetch --depth 1 origin "refs/heads/$branch"
                 git diff --exit-code FETCH_HEAD -- "$file"
               else
                 git switch -c "$branch"
                 git -c user.name="Azure Pipelines" -c user.email="azure-pipelines@users.noreply.github.com" commit -m "$title" -- "$file"
-                git push origin "HEAD:refs/heads/$branch"
+                if ! "${remote_git[@]}" push origin "HEAD:refs/heads/$branch"; then
+                  echo "Push failed for $REPO on $branch. For HTTP 403, confirm the pipeline secret matches the authorized token and check GitHub write restrictions." >&2
+                  exit 1
+                fi
               fi
               existing=$(gh pr list --repo "$REPO" --head "$branch" --base "$BASE" --state all --json url --jq '.[0].url // empty')
               if [[ -n "$existing" ]]; then
